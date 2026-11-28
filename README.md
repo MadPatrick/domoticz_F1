@@ -61,3 +61,11 @@ The plugin creates one Domoticz device:
 ## Author
 
 [MadPatrick](https://github.com/MadPatrick)
+
+## Tests
+
+The tests run without Domoticz (they use a small fake Domoticz module and a sample calendar):
+
+```
+python3 -m unittest discover tests
+```
