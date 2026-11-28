@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 <plugin key="F1Info" name="F1 Race Info" author="MadPatrick" version="0.3.2"
-        wikilink="https://files-f1.motorsportcalendars.com"
+        wikilink="https://github.com/MadPatrick/domoticz_F1#readme"
         externallink="https://github.com/MadPatrick/Domoticz_F1">
     <description>
         <h2>F1 Race Info</h2>
@@ -24,7 +24,7 @@
                 <option label="Nederlands" value="nl"/>
             </options>
         </param>
-        <param field="Mode1" label="Fixed UTC offset in hours" width="75px" required="true" default="1"/>
+        <param field="Mode1" label="Fixed UTC offset in hours" width="75px" required="false" default="1"/>
         <param field="Mode2" label="Poll interval minutes" width="50px" required="true" default="60"/>
         <param field="Mode3" label="Show sessions" width="200px">
             <options>
@@ -33,7 +33,7 @@
                 <option label="Race" value="race"/>
             </options>
         </param>
-        <param field="Mode4" label="Next-event visibility (days)" width="75px" required="true" default="3" min="0"/>
+        <param field="Mode4" label="Next-event visibility (days)" width="75px" required="true" default="3"/>
         <param field="Mode5" label="No-event text (blank = empty value)" width="200px" required="false" default=""/>
         <param field="Mode6" label="Time zone" width="250px">
             <options>
@@ -64,6 +64,7 @@ SESSION_SEP = " - "
 WINDOW_HOURS = 4
 WEEKEND_DAYS = 4
 FETCH_TIMEOUT = 5
+FETCH_RETRY_HEARTBEATS = 5   # retry a failed calendar fetch after 5 minutes
 TZ_LOOKUP_RETRY_HEARTBEATS = 10
 TZ_LOOKUP_RETRY_MAX_HEARTBEATS = 360
 SESSION_FILTERS = ("all", "sprint_race", "race")
@@ -105,6 +106,8 @@ class BasePlugin:
         self.lastLocation = None
         self.lastNextEvent = None
         self.cachedEvents = []
+        self.parsedEvents = []
+        self.nextFetchHeartbeat = 0
         self.imageID = 0
 
         # ICS fetches run on a background thread so a slow/unreachable feed
@@ -183,6 +186,20 @@ class BasePlugin:
             )
             return default
 
+    def _read_offset_parameter(self, field, default):
+        """UTC offset in hours; half hours such as 5.5 or 5,5 are allowed."""
+        raw = Parameters.get(field, "")
+        if raw is None or str(raw).strip() == "":
+            return default
+        try:
+            value = float(str(raw).strip().replace(",", "."))
+            if not -14 <= value <= 14:
+                raise ValueError
+            return int(value) if value.is_integer() else value
+        except ValueError:
+            Domoticz.Error(f"Invalid {field} value '{raw}'. Using default {default}.")
+            return default
+
     def onStart(self):
         self._stop_event.clear()
 
@@ -200,7 +217,7 @@ class BasePlugin:
         self.days = DAYS_NL if language == "nl" else DAYS_EN
         self.months = MONTHS_NL if language == "nl" else MONTHS_EN
 
-        self.offset = self._read_int_parameter("Mode1", 1, -24, 24)
+        self.offset = self._read_offset_parameter("Mode1", 1)
         # An empty Mode6 (hardware added before this option existed) means
         # the Domoticz location, so those installs start following summer time.
         tz_mode = str(Parameters.get("Mode6", "") or "").strip().lower()
@@ -264,7 +281,7 @@ class BasePlugin:
         if self.cachedEvents:
             self._updateNextEventDevice()
 
-        if self.heartbeatCount % self.pollInterval != 0:
+        if self.heartbeatCount < self.nextFetchHeartbeat:
             return
 
         Domoticz.Debug("Heartbeat: fetching ICS calendar.")
@@ -366,6 +383,7 @@ class BasePlugin:
                 Domoticz.Debug("ICS fetch already in progress, skipping this trigger.")
                 return
             self._fetch_in_progress = True
+        self.nextFetchHeartbeat = self.heartbeatCount + self.pollInterval
 
         Domoticz.Debug("GET " + self.ics_url)
         self._fetch_thread = threading.Thread(
@@ -418,6 +436,7 @@ class BasePlugin:
                     + self._describeCurrentOffset() + ")"
                 )
                 if self.cachedEvents:
+                    # Local times change with the time zone: parse again.
                     self._applyEvents(self.cachedEvents)
                 continue
 
@@ -440,7 +459,10 @@ class BasePlugin:
                 continue
 
             if status == "error":
-                Domoticz.Error("Failed to fetch ICS: " + payload)
+                retry = min(FETCH_RETRY_HEARTBEATS, self.pollInterval)
+                Domoticz.Error("Failed to fetch ICS: " + payload
+                               + "; retrying in " + str(retry) + " min")
+                self.nextFetchHeartbeat = self.heartbeatCount + retry
                 continue
 
             self._processICSText(payload)
@@ -456,7 +478,8 @@ class BasePlugin:
     def _applyEvents(self, events):
         try:
             self.cachedEvents = events
-            text, location = self._buildWeekendText(events)
+            self.parsedEvents = self._parseEvents(events)
+            text, location = self._buildWeekendText(self.parsedEvents)
 
             # If text is empty, use Mode5. When Mode5 is blank this remains "".
             display_text = text if text else self.noEventText
@@ -482,7 +505,7 @@ class BasePlugin:
 
     def _updateNextEventDevice(self):
         try:
-            next_event = self._buildNextEventText(self.cachedEvents)
+            next_event = self._buildNextEventText(self.parsedEvents)
 
             if next_event != self.lastNextEvent:
                 Devices[UNIT_NEXT_EVENT].Update(
@@ -520,8 +543,11 @@ class BasePlugin:
                 in_event = False
 
             elif in_event:
-                if line.startswith("SUMMARY:"):
-                    ev["SUMMARY"] = line[8:]
+                if line.upper().startswith(("SUMMARY:", "SUMMARY;")):
+                    # SUMMARY may carry parameters (SUMMARY;LANGUAGE=nl:...).
+                    colon = line.find(":")
+                    if colon != -1:
+                        ev["SUMMARY"] = self._unescapeText(line[colon + 1:])
 
                 elif line.upper().startswith(("DTSTART", "DTEND")):
                     key = "DTSTART" if line.upper().startswith("DTSTART") else "DTEND"
@@ -530,6 +556,12 @@ class BasePlugin:
                         ev[key], ev[key + "_TZID"] = parsed
 
         return events
+
+    @staticmethod
+    def _unescapeText(value):
+        """Undo the ICS text escapes for backslash, semicolon, comma and newline."""
+        return re.sub(r"\\([\\;,nN])",
+                      lambda m: "\n" if m.group(1) in "nN" else m.group(1), value)
 
     @staticmethod
     def _parseDtProperty(line):
@@ -600,16 +632,30 @@ class BasePlugin:
             return not TRAINING_RE.search(session_lower)
         return "grand prix" in session_lower
 
-    def _buildWeekendText(self, events):
-        now = self._utcToLocal(datetime.datetime.utcnow())
-
+    def _parseEvents(self, events):
+        """Raw ICS events -> sorted (start, end, session, location) in local
+        time. Done once per fetch (or time zone change), not every minute."""
         parsed = []
         for ev in events:
-            dt = self._parseDT(ev["DTSTART"], ev["DTSTART_TZID"])
+            dt_start = self._parseDT(ev["DTSTART"], ev["DTSTART_TZID"])
             session, location = self._parseSummary(ev["SUMMARY"])
-            parsed.append((dt, session, location))
-
+            # Use the end time when available; without DTEND assume 2 hours.
+            if "DTEND" in ev:
+                dt_end = self._parseDT(ev["DTEND"], ev["DTEND_TZID"])
+            else:
+                dt_end = dt_start + datetime.timedelta(hours=2)
+            parsed.append((dt_start, dt_end, session, location))
         parsed.sort(key=lambda x: x[0])
+        return parsed
+
+    @staticmethod
+    def _utcNow():
+        """Naive UTC now (datetime.utcnow() is deprecated since Python 3.12)."""
+        return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+    def _buildWeekendText(self, events):
+        now = self._utcToLocal(self._utcNow())
+        parsed = [(dt, session, location) for dt, _, session, location in events]
 
         future_idx = None
         for i, item in enumerate(parsed):
@@ -656,25 +702,10 @@ class BasePlugin:
                 + " : " + session)
 
     def _buildNextEventText(self, events):
-        now = self._utcToLocal(datetime.datetime.utcnow())
+        now = self._utcToLocal(self._utcNow())
         cutoff = now + datetime.timedelta(days=self.nextEventDays)
 
-        parsed = []
-        for ev in events:
-            dt_start = self._parseDT(ev["DTSTART"], ev["DTSTART_TZID"])
-            session, location = self._parseSummary(ev["SUMMARY"])
-
-            # Use the end time when available; without DTEND assume 2 hours.
-            if "DTEND" in ev:
-                dt_end = self._parseDT(ev["DTEND"], ev["DTEND_TZID"])
-            else:
-                dt_end = dt_start + datetime.timedelta(hours=2)
-
-            parsed.append((dt_start, dt_end, session, location))
-
-        parsed.sort(key=lambda x: x[0])
-
-        for dt_start, dt_end, session, location in parsed:
+        for dt_start, dt_end, session, location in events:
             # The session is over once its end time has passed.
             if now >= dt_end:
                 continue

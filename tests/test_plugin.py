@@ -160,5 +160,39 @@ class TimeZoneRetryTest(PluginTestCase):
         self.assertEqual(p.tzRetryHeartbeats, plugin.TZ_LOOKUP_RETRY_MAX_HEARTBEATS)
 
 
+class LowPriorityFixesTest(PluginTestCase):
+    def test_summary_with_parameters_and_escapes(self):
+        feed = EN_FEED.replace("SUMMARY:F1: FP1 (Qatar Grand Prix)",
+                               "SUMMARY;LANGUAGE=en:F1: FP1 (Qatar Grand Prix)")
+        feed = feed.replace("Qatar Grand Prix", "Qatar\\, Lusail")
+        self.start()._processICSText(feed)
+        self.assertEqual(len(self.weekend_lines()), 3)
+        self.assertEqual(builtins.Devices[plugin.UNIT_WEEKEND].Name, "Qatar, Lusail")
+
+    def test_half_hour_offset(self):
+        fake_domoticz.install(dict(make_params(), Mode1="5,5"))
+        p = plugin.BasePlugin()
+        p.onStart()
+        self.addCleanup(p.onStop)
+        self.assertEqual(p._parseDT("20261129T160000Z", "UTC"),
+                         datetime.datetime(2026, 11, 29, 21, 30))
+
+    def test_failed_fetch_retries_after_five_minutes(self):
+        p = self.start()
+        p._fetchCalendar = lambda: setattr(p, "nextFetchHeartbeat", p.heartbeatCount + p.pollInterval)
+        p._result_queue.put(("error", "timeout"))
+        p.onHeartbeat()
+        self.assertEqual(p.nextFetchHeartbeat, p.heartbeatCount + plugin.FETCH_RETRY_HEARTBEATS)
+
+    def test_events_parsed_once_per_fetch(self):
+        p = self.start()
+        p._processICSText(EN_FEED)
+        calls = []
+        original = p._parseDT
+        p._parseDT = lambda *a: calls.append(a) or original(*a)
+        p.onHeartbeat()
+        self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
