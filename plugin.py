@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-<plugin key="F1Info" name="F1 Race Info" author="MadPatrick" version="0.3.2"
+<plugin key="F1Info" name="F1 Race Info" author="MadPatrick" version="0.3.3"
         wikilink="https://github.com/MadPatrick/domoticz_F1#readme"
         externallink="https://github.com/MadPatrick/Domoticz_F1">
     <description>
         <h2>F1 Race Info</h2>
-        <p><strong>Version:</strong> 0.3.2</p>
+        <p><strong>Version:</strong> 0.3.3</p>
         <p>Retrieves upcoming Formula 1 race weekends from the Motorsport Calendars ICS feed.</p>
         <h3>Features</h3>
         <ul>
@@ -279,6 +279,8 @@ class BasePlugin:
             self._lookupTimeZone()
 
         if self.cachedEvents:
+            # Both devices move on by the clock, not only after a fetch.
+            self._updateWeekendDevice()
             self._updateNextEventDevice()
 
         if self.heartbeatCount < self.nextFetchHeartbeat:
@@ -476,9 +478,27 @@ class BasePlugin:
         self._applyEvents(events)
 
     def _applyEvents(self, events):
+        self.cachedEvents = events
         try:
-            self.cachedEvents = events
             self.parsedEvents = self._parseEvents(events)
+        except Exception as e:
+            Domoticz.Error("Error processing ICS events: " + str(e))
+            return
+        self._updateWeekendDevice()
+        self._updateNextEventDevice()
+
+    def _deviceExists(self, unit):
+        """False when the user deleted the device. Only a debug line, so a
+        missing device does not log an error every minute."""
+        if unit in Devices:
+            return True
+        Domoticz.Debug("Device unit " + str(unit) + " not found, skipping update.")
+        return False
+
+    def _updateWeekendDevice(self):
+        if not self._deviceExists(UNIT_WEEKEND):
+            return
+        try:
             text, location = self._buildWeekendText(self.parsedEvents)
 
             # If text is empty, use Mode5. When Mode5 is blank this remains "".
@@ -498,12 +518,12 @@ class BasePlugin:
 
                 Domoticz.Log("Weekend device updated (" + device_name + ")")
 
-            self._updateNextEventDevice()
-
         except Exception as e:
             Domoticz.Error("Error updating F1 Weekend device: " + str(e))
 
     def _updateNextEventDevice(self):
+        if not self._deviceExists(UNIT_NEXT_EVENT):
+            return
         try:
             next_event = self._buildNextEventText(self.parsedEvents)
 
@@ -592,8 +612,11 @@ class BasePlugin:
 
         if tzid == "UTC":
             dt = self._utcToLocal(dt)
+        elif tzid == "LOCAL":
+            # Floating time without TZID: already the wall-clock time.
+            pass
         else:
-            # TZID-tagged (or missing) value: convert the wall-clock time to
+            # TZID-tagged value: convert the wall-clock time to
             # UTC using the named IANA zone, then apply the same offset used
             # for the "now" comparisons so both bases line up.
             try:
@@ -602,10 +625,10 @@ class BasePlugin:
                            .replace(tzinfo=None)
                 dt = self._utcToLocal(dt_utc)
             except Exception:
-                # Unknown/non-IANA TZID (or no TZID at all, tzid == "LOCAL"):
-                # keep the previous no-op behaviour but make it visible.
+                # Unknown/non-IANA TZID: keep the wall-clock value but make
+                # it visible.
                 Domoticz.Debug(
-                    "_parseDT: unrecognized or missing TZID '" + str(tzid) +
+                    "_parseDT: unrecognized TZID '" + str(tzid) +
                     "', using wall-clock value without timezone conversion"
                 )
 

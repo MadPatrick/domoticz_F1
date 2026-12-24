@@ -8,6 +8,7 @@ import importlib
 import os
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -54,6 +55,24 @@ NL_FEED = sample_feed("Vrije Training 1", "Kwalificatie", "Grand Prix van Qatar"
 
 
 class PluginTestCase(unittest.TestCase):
+    def setUp(self):
+        # No network in the tests: onStart would start a real ICS fetch and
+        # time zone lookup, whose results could land in a test's heartbeat.
+        for name in ("_fetchCalendarWorker", "_timeZoneWorker"):
+            patcher = mock.patch.object(plugin.BasePlugin, name, self._no_network)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(plugin.urllib.request, "urlopen",
+                                    side_effect=AssertionError("network used in a test"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _no_network(self, *args):
+        with self._fetch_lock:
+            self._fetch_in_progress = False
+            self.tzLookupInProgress = False
+
     def start(self, **kwargs):
         fake_domoticz.install(make_params(**kwargs))
         self.plugin = plugin.BasePlugin()
@@ -192,6 +211,39 @@ class LowPriorityFixesTest(PluginTestCase):
         p._parseDT = lambda *a: calls.append(a) or original(*a)
         p.onHeartbeat()
         self.assertEqual(calls, [])
+
+
+
+class ReviewDecemberTest(PluginTestCase):
+    def test_deleted_device_logs_no_error(self):
+        p = self.start()
+        p._processICSText(EN_FEED)
+        del builtins.Devices[plugin.UNIT_NEXT_EVENT]
+        del builtins.Devices[plugin.UNIT_WEEKEND]
+        fake_domoticz.LOG.clear()
+        p.lastNextEvent = p.lastText = None
+        p.onHeartbeat()
+        p._processICSText(EN_FEED)
+        self.assertEqual(fake_domoticz.errors(), [])
+
+    def test_weekend_device_follows_the_clock(self):
+        p = self.start()
+        p._processICSText(EN_FEED)
+        before = builtins.Devices[plugin.UNIT_WEEKEND].sValue
+        # One week later the 2026 weekend is over: without a new fetch the
+        # weekend device moves on at the next heartbeat.
+        week = datetime.timedelta(days=7)
+        later = plugin.BasePlugin._utcNow() + week
+        with mock.patch.object(plugin.BasePlugin, "_utcNow", staticmethod(lambda: later)):
+            p.onHeartbeat()
+        self.assertNotEqual(builtins.Devices[plugin.UNIT_WEEKEND].sValue, before)
+
+    def test_floating_time_logs_nothing(self):
+        p = self.start(tz_mode="offset")
+        fake_domoticz.LOG.clear()
+        self.assertEqual(p._parseDT("20261129T160000", "LOCAL"),
+                         datetime.datetime(2026, 11, 29, 16, 0))
+        self.assertEqual(fake_domoticz.LOG, [])
 
 
 if __name__ == "__main__":
