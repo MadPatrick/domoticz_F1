@@ -9,9 +9,9 @@ This plugin fetches the F1 calendar from the [motorsportcalendars.com](https://f
 Sessions are shown with their local date and time (in the time zone of your Domoticz location, including summer time), for example:
 
 ```
-Thu 22 May 17:30 : Practice 1
-Fri 23 May 17:00 : Practice 2
-Sat 24 May 17:00 : Practice 3
+Thu 22 May 17:30 : FP1
+Fri 23 May 17:00 : FP2
+Sat 24 May 17:00 : FP3
 Sat 24 May 20:00 : Qualifying
 Sun 25 May 15:00 : Grand Prix
 ```
